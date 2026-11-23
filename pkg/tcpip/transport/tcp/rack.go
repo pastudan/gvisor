@@ -379,8 +379,10 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 	var timeout time.Duration
 	numLost := 0
 	clockResolution := rc.snd.ep.stack.ClockResolution()
+	w := &rc.snd.sackWalk
+	rc.snd.ep.scoreboard.startWalk(w)
 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
-		if rc.snd.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+		if sacked, _ := w.check(seg.sackBlock()); sacked {
 			continue
 		}
 

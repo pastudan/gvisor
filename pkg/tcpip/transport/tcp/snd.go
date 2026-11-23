@@ -234,6 +234,9 @@ type sender struct {
 
 	// paceTimer resumes sending held back by the pacer.
 	paceTimer timer `state:"nosave"`
+
+	// sackWalk holds the buffers of per-ACK scoreboard walks.
+	sackWalk sackWalk `state:"nosave"`
 }
 
 // protectedWriteList wraps the write list, checking for invalid state when
@@ -1279,6 +1282,8 @@ func (s *sender) SetPipe() {
 	}
 	pipe := 0
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
+	w := &s.sackWalk
+	s.ep.scoreboard.startWalk(w)
 	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
@@ -1297,7 +1302,8 @@ func (s *sender) SetPipe() {
 			if !s1.sequenceNumber.LessThan(s.SndNxt) {
 				break
 			}
-			if s.ep.scoreboard.IsSACKED(sb) {
+			sacked, rangeLost := w.check(sb)
+			if sacked {
 				continue
 			}
 
@@ -1312,7 +1318,7 @@ func (s *sender) SetPipe() {
 			// A segment RACK marked lost is not in flight either, as in
 			// Linux's tcp_packets_in_flight. IsLost alone needs SACKed data
 			// above the segment, which a tail loss never produces.
-			if !s1.lost && !s.ep.scoreboard.IsRangeLost(sb) {
+			if !s1.lost && !rangeLost {
 				pipe++
 			}
 			// SetPipe():

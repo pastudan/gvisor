@@ -215,6 +215,64 @@ func (s *SACKScoreboard) Delete(seq seqnum.Value) {
 	}
 }
 
+// sackWalk answers SACKed and IsLost questions for ranges visited in
+// ascending sequence order, in amortized constant time per range.
+//
+// SetPipe and RACK loss detection walk the whole flight on every ACK. With
+// one B-tree lookup (or two) per segment, an ACK on a large window in
+// recovery cost thousands of lookups; ACKs then queued behind each other for
+// hundreds of milliseconds and the retransmit timer fired although the
+// receiver had all the data.
+type sackWalk struct {
+	// blocks are the scoreboard's ranges in ascending order. They never
+	// overlap: Insert merges overlapping and adjacent ranges.
+	blocks []header.SACKBlock
+	// above[i] is the number of bytes SACKed in blocks[i:].
+	above []seqnum.Size
+	// i is the first block that ends after the last range checked.
+	i    int
+	smss seqnum.Size
+}
+
+// startWalk prepares w for a walk over the current scoreboard.
+func (s *SACKScoreboard) startWalk(w *sackWalk) {
+	w.blocks = w.blocks[:0]
+	s.ranges.Ascend(func(sb header.SACKBlock) bool {
+		w.blocks = append(w.blocks, sb)
+		return true
+	})
+	n := len(w.blocks)
+	if cap(w.above) < n+1 {
+		w.above = make([]seqnum.Size, n+1)
+	}
+	w.above = w.above[:n+1]
+	w.above[n] = 0
+	for i := n - 1; i >= 0; i-- {
+		w.above[i] = w.above[i+1] + w.blocks[i].Start.Size(w.blocks[i].End)
+	}
+	w.i = 0
+	w.smss = seqnum.Size(s.smss)
+}
+
+// check returns what IsSACKED(r) and IsRangeLost(r) would. r.Start must not
+// decrease from one call to the next within a walk.
+func (w *sackWalk) check(r header.SACKBlock) (sacked, lost bool) {
+	for w.i < len(w.blocks) && w.blocks[w.i].End.LessThanEq(r.Start) {
+		w.i++
+	}
+	j := w.i
+	if j < len(w.blocks) && w.blocks[j].Start.LessThanEq(r.Start) {
+		if r.End.LessThanEq(w.blocks[j].End) {
+			return true, false
+		}
+		// The block covers the start of r only; IsRangeLost counts the
+		// blocks after it.
+		j++
+	}
+	n := len(w.blocks) - j
+	return false, n >= nDupAckThreshold || w.above[j] >= seqnum.Size(nDupAckThreshold-1)*w.smss
+}
+
 // Copy provides a copy of the SACK scoreboard.
 func (s *SACKScoreboard) Copy() (sackBlocks []header.SACKBlock, maxSACKED seqnum.Value) {
 	s.ranges.Ascend(func(sb header.SACKBlock) bool {
