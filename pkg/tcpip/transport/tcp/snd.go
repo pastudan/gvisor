@@ -1469,8 +1469,17 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 	// block. The following blocks can be in arbitrary order.
 	sackBlocks := make([]header.SACKBlock, n)
 	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
+	// Ascending, because the walk below moves one cursor forward through
+	// the write list for all blocks (as Linux's tcp_sacktag_write_queue).
+	// In descending order only the highest block was processed: the
+	// cursor had passed every lower block by the time it got to them, so
+	// segments SACKed in a lower block, typically retransmissions filling
+	// an older hole, never updated RACK. RACK then could not detect a lost
+	// retransmission (only the retransmit timer could), and when such
+	// segments were later cumulatively acknowledged below RACK.fack it
+	// took them for reordering.
 	sort.Slice(sackBlocks, func(i, j int) bool {
-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+		return sackBlocks[i].Start.LessThan(sackBlocks[j].Start)
 	})
 
 	seg := s.writeList.Front()
