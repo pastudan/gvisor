@@ -15,10 +15,8 @@
 package tcp
 
 import (
-	"fmt"
 	"math"
 	"math/rand/v2"
-	"os"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -293,66 +291,6 @@ func (b *bbrState) OnAck(rs *rateSample) {
 	bw := b.bw()
 	b.setPacingRate(bw, b.pacingGain)
 	b.setCwnd(rs, bw)
-	if bbrTrace {
-		b.trace(now)
-	}
-}
-
-// LAB ONLY (remove before upstreaming): GVISOR_BBR_TRACE=1 prints the BBR
-// and sender state every 50ms to stderr.
-var bbrTrace = os.Getenv("GVISOR_BBR_TRACE") != ""
-
-var (
-	bbrTraceStart tcpip.MonotonicTime
-	bbrTraceLast  tcpip.MonotonicTime
-)
-
-func (b *bbrState) trace(now tcpip.MonotonicTime) {
-	if bbrTraceStart == (tcpip.MonotonicTime{}) {
-		bbrTraceStart = now
-	}
-	if now.Sub(bbrTraceLast) < 50*time.Millisecond {
-		return
-	}
-	bbrTraceLast = now
-	s := b.s
-	mss := float64(s.MaxPayloadSize)
-	st := s.ep.stack.Stats().TCP
-	// Window room: how far SND.NXT may still go under the receiver's window.
-	rwndLeft := int64(s.SndUna.Add(s.SndWnd)) - int64(s.SndNxt)
-	// What the flight is made of, segment by segment.
-	var nSeg, nSacked, nLostMark, nRangeLost, nRtx, nAckedFlag int
-	for seg := s.writeList.Front(); seg != nil && seg != s.writeNext && seg.xmitCount > 0; seg = seg.Next() {
-		nSeg++
-		sb := seg.sackBlock()
-		if s.ep.scoreboard.IsSACKED(sb) {
-			nSacked++
-			continue
-		}
-		if seg.lost {
-			nLostMark++
-		}
-		if s.ep.scoreboard.IsRangeLost(sb) {
-			nRangeLost++
-		}
-		if seg.xmitCount > 1 {
-			nRtx++
-		}
-		if seg.acked {
-			nAckedFlag++
-		}
-	}
-	fmt.Fprintf(os.Stderr, "  flight: segs=%d sacked=%d unsacked=%d lostMark=%d rangeLost=%d rtx=%d ackedFlag=%d SackedOut=%d HighRxt-Una=%d maxSACKed-Una=%d\n",
-		nSeg, nSacked, nSeg-nSacked, nLostMark, nRangeLost, nRtx, nAckedFlag, s.SackedOut,
-		int64(s.FastRecovery.HighRxt)-int64(s.SndUna), int64(s.ep.scoreboard.MaxSACKED())-int64(s.SndUna))
-	fmt.Fprintf(os.Stderr, "bbr t=%6.2f mode=%d gain=%.2f bw=%6.1f pace=%6.1f cwnd=%5d out=%5d rec=%v st=%d rtx=%d rto=%d round=%d rwnd=%.2fMB rwndLeft=%dkB flightMB=%.2f paceAhead=%.1fms sacked=%.2fMB applim=%v\n",
-		now.Sub(bbrTraceStart).Seconds(), b.mode, b.pacingGain,
-		b.bw()*mss*8/1e6, s.pacingRate*8/1e6,
-		s.SndCwnd, s.Outstanding, s.FastRecovery.Active, s.state,
-		st.Retransmits.Value(), st.Timeouts.Value(), b.roundCount,
-		float64(s.SndWnd)/1e6, rwndLeft/1000, float64(s.SndUna.Size(s.SndNxt))/1e6,
-		float64(s.paceNext.Sub(now).Microseconds())/1000,
-		float64(s.ep.scoreboard.Sacked())/1e6, s.appLimited != 0)
 }
 
 func (b *bbrState) updateBW(rs *rateSample) {
