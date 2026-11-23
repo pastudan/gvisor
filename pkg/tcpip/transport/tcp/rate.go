@@ -165,7 +165,15 @@ func (s *sender) rateMarkSACKed(sb header.SACKBlock, now tcpip.MonotonicTime) {
 			continue
 		}
 		seg.rateCounted = true
-		s.rateOnDelivered(seg, s.pCount(seg, s.MaxPayloadSize), now)
+		pc := s.pCount(seg, s.MaxPayloadSize)
+		s.rateOnDelivered(seg, pc, now)
+		// A selectively acknowledged packet has left the network. In
+		// recovery SetPipe accounts for it; otherwise the sender used to
+		// keep counting it as in flight until the cumulative ACK, which
+		// (as that ACK skips SACKed segments) never uncounted it.
+		if s.state == tcpip.Open || s.state == tcpip.Disorder {
+			s.Outstanding = max(s.Outstanding-pc, 0)
+		}
 	}
 }
 
@@ -253,10 +261,14 @@ func (s *sender) paceTimerExpired() tcpip.Error {
 	if s.paceTimer.isUninitialized() || !s.paceTimer.checkExpiration() {
 		return nil
 	}
+	// Resume what an ACK would have done: repairs first, then new data.
 	if s.FastRecovery.Active && s.ep.SACKPermitted {
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+			// RACK repairs only the segments it marked lost; new
+			// data still goes out through sendData below.
 			s.rc.DoRecovery(nil, false)
 		} else if sr, ok := s.lr.(*sackRecovery); ok {
+			// RFC 6675 recovery sends both repairs and new data.
 			dataSent := sr.handleSACKRecovery(s.MaxPayloadSize, s.SndUna.Add(s.SndWnd))
 			s.postXmit(dataSent, true /* shouldScheduleProbe */)
 			return nil

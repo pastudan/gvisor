@@ -152,8 +152,13 @@ type sender struct {
 	// maxRTO is the maximum permitted value for sender.rto.
 	maxRTO time.Duration
 
-	// maxRetries is the maximum permitted retransmissions.
+	// maxRetries is the maximum number of retransmission timeouts permitted
+	// without forward progress.
 	maxRetries uint32
+
+	// rtoRetries is the number of retransmission timeouts since SND.UNA last
+	// advanced.
+	rtoRetries uint32
 
 	// gso is set if generic segmentation offload is enabled.
 	gso bool
@@ -572,6 +577,11 @@ func (s *sender) resendSegment() {
 		s.FastRecovery.HighRxt = seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())) - 1
 		s.FastRecovery.RescueRxt = seg.sequenceNumber.Add(seqnum.Size(seg.payloadSize())) - 1
 		s.sendSegment(seg)
+		// After an RTO, writeNext points back at SndUna. Move it past seg so
+		// sendData does not send it a second time.
+		if s.writeNext == seg {
+			s.updateWriteNext(seg.Next())
+		}
 		s.ep.stack.Stats().TCP.FastRetransmit.Increment()
 		s.ep.stats.SendErrors.FastRetransmit.Increment()
 
@@ -699,7 +709,15 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// NOTE: We take the stricter interpretation and just expunge all
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
-	s.ep.scoreboard.Reset()
+	//
+	// A rate-based congestion control keeps it, as Linux does: after an RTO
+	// on a large window, resending everything from SND.UNA (much of which
+	// the receiver already has) costs several round trips at a window of
+	// one. The information is dropped only if the receiver reneged, which
+	// shows as the segment that timed out being marked SACKed.
+	if front := s.writeList.Front(); s.rcc == nil || front == nil || s.ep.scoreboard.IsSACKED(front.sackBlock()) {
+		s.ep.scoreboard.Reset()
+	}
 	s.updateWriteNext(s.writeList.Front())
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
@@ -716,8 +734,11 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 
 	seg := s.writeNext
 	// RFC 1122 4.2.3.5: Close the connection when the number of
-	// retransmissions for this segment is beyond a limit.
-	if seg != nil && seg.xmitCount > s.maxRetries {
+	// retransmissions is beyond a limit. Count only timeouts. SACK recovery and
+	// RACK can resend a segment many times within a few RTTs, which does not
+	// show that the path has failed.
+	s.rtoRetries++
+	if seg != nil && s.rtoRetries > s.maxRetries {
 		s.ep.stack.Stats().TCP.EstablishedTimedout.Increment()
 		return &tcpip.ErrTimeout{}
 	}
@@ -1287,7 +1308,11 @@ func (s *sender) SetPipe() {
 			// NOTE: here we mark the whole segment as lost. We do not try
 			// and test every byte in our write buffer as we maintain our
 			// pipe in terms of outstanding packets and not bytes.
-			if !s.ep.scoreboard.IsRangeLost(sb) {
+			//
+			// A segment RACK marked lost is not in flight either, as in
+			// Linux's tcp_packets_in_flight. IsLost alone needs SACKed data
+			// above the segment, which a tail loss never produces.
+			if !s1.lost && !s.ep.scoreboard.IsRangeLost(sb) {
 				pipe++
 			}
 			// SetPipe():
@@ -1317,6 +1342,16 @@ func (s *sender) shouldEnterRecovery() bool {
 // +checklocks:s.ep.mu
 func (s *sender) detectLoss(seg *segment) (fastRetransmit bool) {
 	// We're not in fast recovery yet.
+
+	// Preserve timeout recovery until the pre-RTO flight is acknowledged, so
+	// that its losses get one congestion response. In particular, a duplicate
+	// ACK must not change the state to Disorder. A retransmission lost in this
+	// state waits for the next RTO. See RFC 6582, section 3.2, steps 2 and 4;
+	// RFC 8985, section 9.3; and, for an RTO during loss recovery, RFC 6675,
+	// section 5.1.
+	if s.state == tcpip.RTORecovery {
+		return false
+	}
 
 	// If RACK is enabled and there is no reordering we should honor the
 	// three duplicate ACK rule to enter recovery.
@@ -1691,6 +1726,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// Ignore ack if it doesn't acknowledge any new data.
 	if (ack - 1).InRange(s.SndUna, s.SndNxt) {
 		s.DupAckCount = 0
+		s.rtoRetries = 0
 
 		// See : https://tools.ietf.org/html/rfc1323#section-3.3.
 		// Specifically we should only update the RTO using TSEcr if the
@@ -1843,7 +1879,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// After the reorder window is calculated, detect any loss by checking
 		// if the time elapsed after the segments are sent is greater than the
 		// reorder window.
-		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 && !s.FastRecovery.Active {
+		// Do not start fast recovery while timeout recovery is still draining
+		// the pre-RTO flight. See sender.detectLoss.
+		if numLost := s.rc.detectLoss(rcvdSeg.rcvdTime); numLost > 0 && !s.FastRecovery.Active && s.state != tcpip.RTORecovery {
 			// If any segment is marked as lost by
 			// RACK, enter recovery and retransmit
 			// the lost segments.

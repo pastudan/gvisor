@@ -442,7 +442,9 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
 	// (gvisor#9707/#9778). detectLoss arms the timer from rcvdTime-derived
 	// values, so evaluating it at the timer target keeps the two consistent.
 	numLost := rc.detectLoss(rc.snd.reorderTimer.target)
-	if numLost == 0 {
+	// A reordering timer must not start fast recovery while timeout recovery
+	// is still draining the pre-RTO flight. See sender.detectLoss.
+	if numLost == 0 || rc.snd.state == tcpip.RTORecovery {
 		return nil
 	}
 
@@ -463,6 +465,9 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
 // +checklocksexclude:rc.snd.rtt.rttMutex
 func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 	snd := rc.snd
+	// detectLoss may have marked more segments lost, which are no longer in
+	// flight.
+	snd.SetPipe()
 	if fastRetransmit {
 		snd.resendSegment()
 	}

@@ -77,6 +77,17 @@ const (
 	// rounds.
 	bbrFullBWThresh = 1.25
 	bbrFullBWRounds = 3
+
+	// bbrStartupCwndGain is the Startup cwnd gain. BBRv1 used the pacing
+	// gain (2.885); BBRv2 and v3 use 2, which overshoots a shallow
+	// bottleneck queue by much less.
+	bbrStartupCwndGain = 2.0
+
+	// Startup also ends, as in BBRv2/v3, after a round in which more than
+	// bbrStartupLossThresh of the packets sent were lost (and at least
+	// bbrStartupLossMin): the pipe is full and the queue is overflowing.
+	bbrStartupLossThresh = 0.02
+	bbrStartupLossMin    = 8
 )
 
 // bbrCycleGains are the ProbeBW pacing gains, one phase per min_rtt: probe
@@ -126,6 +137,11 @@ type bbrState struct {
 	fullBWCount   int
 	fullBWReached bool
 
+	// sender.lostPackets and sender.delivered at the start of the current
+	// round, for the per-round loss rate.
+	roundLost      uint64
+	roundDelivered uint64
+
 	// ProbeBW gain cycle.
 	cycleIdx   int
 	cycleStamp tcpip.MonotonicTime
@@ -150,7 +166,20 @@ func newBBRCC(s *sender) *bbrState {
 func (b *bbrState) enterStartup() {
 	b.mode = bbrStartup
 	b.pacingGain = bbrHighGain
-	b.cwndGain = bbrHighGain
+	b.cwndGain = bbrStartupCwndGain
+}
+
+// checkStartupHighLoss runs at the end of each round trip.
+func (b *bbrState) checkStartupHighLoss() {
+	lost := b.s.lostPackets - b.roundLost
+	delivered := b.s.delivered - b.roundDelivered
+	b.roundLost, b.roundDelivered = b.s.lostPackets, b.s.delivered
+	if b.fullBWReached || b.mode != bbrStartup {
+		return
+	}
+	if lost >= bbrStartupLossMin && float64(lost) > bbrStartupLossThresh*float64(lost+delivered) {
+		b.fullBWReached = true
+	}
 }
 
 // bw is the bottleneck bandwidth estimate, in packets per second.
@@ -216,6 +245,10 @@ func (b *bbrState) HandleRTOExpired() {
 	b.fullBW = 0
 	b.fullBWCount = 0
 	b.roundStart = true
+	// As in Linux's Loss state: no packet conservation, cwnd grows by
+	// what is delivered, and the saved cwnd comes back when it ends.
+	b.prevRecovering = true
+	b.packetConservation = false
 }
 
 // Update implements congestionControl.Update. BBR does its work in OnAck.
@@ -285,13 +318,41 @@ func (b *bbrState) trace(now tcpip.MonotonicTime) {
 	s := b.s
 	mss := float64(s.MaxPayloadSize)
 	st := s.ep.stack.Stats().TCP
-	fmt.Fprintf(os.Stderr, "bbr t=%6.2f mode=%d gain=%.2f bw=%6.1f pace=%6.1f minrtt=%3dms cwnd=%5d out=%5d rec=%v state=%d rtx=%d rto=%d round=%d fullbw=%.1f/%d applim=%v wnext=%v rsint=%.0fms rsdel=%d\n",
+	// Window room: how far SND.NXT may still go under the receiver's window.
+	rwndLeft := int64(s.SndUna.Add(s.SndWnd)) - int64(s.SndNxt)
+	// What the flight is made of, segment by segment.
+	var nSeg, nSacked, nLostMark, nRangeLost, nRtx, nAckedFlag int
+	for seg := s.writeList.Front(); seg != nil && seg != s.writeNext && seg.xmitCount > 0; seg = seg.Next() {
+		nSeg++
+		sb := seg.sackBlock()
+		if s.ep.scoreboard.IsSACKED(sb) {
+			nSacked++
+			continue
+		}
+		if seg.lost {
+			nLostMark++
+		}
+		if s.ep.scoreboard.IsRangeLost(sb) {
+			nRangeLost++
+		}
+		if seg.xmitCount > 1 {
+			nRtx++
+		}
+		if seg.acked {
+			nAckedFlag++
+		}
+	}
+	fmt.Fprintf(os.Stderr, "  flight: segs=%d sacked=%d unsacked=%d lostMark=%d rangeLost=%d rtx=%d ackedFlag=%d SackedOut=%d HighRxt-Una=%d maxSACKed-Una=%d\n",
+		nSeg, nSacked, nSeg-nSacked, nLostMark, nRangeLost, nRtx, nAckedFlag, s.SackedOut,
+		int64(s.FastRecovery.HighRxt)-int64(s.SndUna), int64(s.ep.scoreboard.MaxSACKED())-int64(s.SndUna))
+	fmt.Fprintf(os.Stderr, "bbr t=%6.2f mode=%d gain=%.2f bw=%6.1f pace=%6.1f cwnd=%5d out=%5d rec=%v st=%d rtx=%d rto=%d round=%d rwnd=%.2fMB rwndLeft=%dkB flightMB=%.2f paceAhead=%.1fms sacked=%.2fMB applim=%v\n",
 		now.Sub(bbrTraceStart).Seconds(), b.mode, b.pacingGain,
-		b.bw()*mss*8/1e6, s.pacingRate*8/1e6, b.minRTT.Milliseconds(),
+		b.bw()*mss*8/1e6, s.pacingRate*8/1e6,
 		s.SndCwnd, s.Outstanding, s.FastRecovery.Active, s.state,
-		st.Retransmits.Value(), st.Timeouts.Value(),
-		b.roundCount, b.fullBW*mss*8/1e6, b.fullBWCount, s.appLimited != 0, s.writeNext != nil,
-		float64(s.rs.interval.Microseconds())/1000, s.rs.delivered)
+		st.Retransmits.Value(), st.Timeouts.Value(), b.roundCount,
+		float64(s.SndWnd)/1e6, rwndLeft/1000, float64(s.SndUna.Size(s.SndNxt))/1e6,
+		float64(s.paceNext.Sub(now).Microseconds())/1000,
+		float64(s.ep.scoreboard.Sacked())/1e6, s.appLimited != 0)
 }
 
 func (b *bbrState) updateBW(rs *rateSample) {
@@ -304,6 +365,7 @@ func (b *bbrState) updateBW(rs *rateSample) {
 		b.roundCount++
 		b.roundStart = true
 		b.packetConservation = false
+		b.checkStartupHighLoss()
 	}
 	bw := float64(rs.delivered) / rs.interval.Seconds()
 	// An application-limited sample says nothing about the path unless it
@@ -355,7 +417,7 @@ func (b *bbrState) checkDrain(now tcpip.MonotonicTime) {
 	if b.mode == bbrStartup && b.fullBWReached {
 		b.mode = bbrDrain
 		b.pacingGain = bbrDrainGain
-		b.cwndGain = bbrHighGain
+		b.cwndGain = bbrStartupCwndGain
 	}
 	if b.mode == bbrDrain && b.s.Outstanding <= b.bdp(b.bw(), 1) {
 		b.enterProbeBW(now)
