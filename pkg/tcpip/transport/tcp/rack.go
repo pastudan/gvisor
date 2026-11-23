@@ -489,6 +489,9 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 		if snd.Outstanding >= snd.SndCwnd {
 			break
 		}
+		if snd.rcc != nil && !snd.paceGate() {
+			break
+		}
 
 		if sent := snd.maybeSendSegment(seg, int(snd.ep.scoreboard.SMSS()), snd.SndUna.Add(snd.SndWnd)); !sent {
 			break

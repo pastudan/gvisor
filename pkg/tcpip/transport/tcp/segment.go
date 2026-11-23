@@ -90,6 +90,17 @@ type segment struct {
 
 	// lost indicates if the segment is marked as lost by RACK.
 	lost bool
+
+	// Delivery rate state at the last transmission (see rate.go). Only
+	// used when the congestion control is rate based.
+	rateDelivered     uint64              `state:"nosave"`
+	rateDeliveredTime tcpip.MonotonicTime `state:"nosave"`
+	rateFirstSentTime tcpip.MonotonicTime `state:"nosave"`
+	rateAppLimited    bool                `state:"nosave"`
+	// rateCounted is set once the segment's delivery was counted (when it
+	// was selectively acknowledged), so its cumulative ACK doesn't count it
+	// again.
+	rateCounted bool `state:"nosave"`
 }
 
 func newIncomingSegment(id stack.TransportEndpointID, clock tcpip.Clock, pkt *stack.PacketBuffer) (*segment, error) {
@@ -165,6 +176,11 @@ func (s *segment) clone() *segment {
 	t.qFlags = s.qFlags
 	t.dataMemSize = s.dataMemSize
 	t.pkt = s.pkt.Clone()
+	t.rateDelivered = s.rateDelivered
+	t.rateDeliveredTime = s.rateDeliveredTime
+	t.rateFirstSentTime = s.rateFirstSentTime
+	t.rateAppLimited = s.rateAppLimited
+	t.rateCounted = s.rateCounted
 	return t
 }
 

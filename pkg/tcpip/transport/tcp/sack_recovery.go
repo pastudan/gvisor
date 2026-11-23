@@ -44,6 +44,9 @@ func (sr *sackRecovery) handleSACKRecovery(limit int, end seqnum.Value) (dataSen
 
 	nextSegHint := snd.writeList.Front()
 	for snd.Outstanding < snd.SndCwnd {
+		if snd.rcc != nil && !snd.paceGate() {
+			return dataSent
+		}
 		var nextSeg *segment
 		var rescueRtx bool
 		nextSeg, nextSegHint, rescueRtx = snd.NextSeg(nextSegHint)

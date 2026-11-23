@@ -25,9 +25,16 @@ import (
 
 const (
 	// maxSACKBlocks is the maximum number of distinct SACKBlocks the
-	// scoreboard will track. Once there are 100 distinct blocks, new
+	// scoreboard will track. Once there are this many distinct blocks, new
 	// insertions will fail.
-	maxSACKBlocks = 100
+	//
+	// Only blocks inside (SndUna, SndNxt] are inserted, so the number of
+	// distinct blocks is bounded by the segments in flight anyway; this cap
+	// is only a backstop. It used to be 100, which a large window reaches
+	// with a few dozen scattered losses: new SACK information was then
+	// dropped, loss recovery could not find the holes and stalled until the
+	// retransmit timer fired.
+	maxSACKBlocks = 1 << 16
 
 	// defaultBtreeDegree is set to 2 as btree.New(2) results in a 2-3-4
 	// tree.

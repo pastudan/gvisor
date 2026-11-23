@@ -190,6 +190,45 @@ type sender struct {
 	// corkTimer is used to drain the segments which are held when TCP_CORK
 	// option is enabled.
 	corkTimer timer `state:"nosave"`
+
+	// rcc is cc when the congestion control is rate based (see rate.go);
+	// nil otherwise, and then none of the fields below are used.
+	rcc rateCongestionControl `state:"nosave"`
+
+	// delivered is the number of packets delivered so far (cumulatively
+	// or selectively acknowledged).
+	delivered uint64 `state:"nosave"`
+
+	// deliveredTime is when delivered last increased.
+	deliveredTime tcpip.MonotonicTime `state:"nosave"`
+
+	// firstSentTime is the send time of the packet that starts the current
+	// flight, for the send-phase length of a rate sample.
+	firstSentTime tcpip.MonotonicTime `state:"nosave"`
+
+	// appLimited, if non-zero, is the delivered count at which the
+	// current application-limited period ends.
+	appLimited uint64 `state:"nosave"`
+
+	// lostPackets is the number of packets retransmitted so far, which is
+	// the number of packets the sender found lost.
+	lostPackets uint64 `state:"nosave"`
+
+	// rateMinRTT is the smallest RTT sample seen, which bounds the shortest
+	// valid rate sample.
+	rateMinRTT time.Duration `state:"nosave"`
+
+	// rs is the rate sample of the ACK being processed.
+	rs rateSample `state:"nosave"`
+
+	// pacingRate is the pacing rate in bytes per second; 0 disables pacing.
+	pacingRate float64 `state:"nosave"`
+
+	// paceNext is when the pacer next lets data out.
+	paceNext tcpip.MonotonicTime `state:"nosave"`
+
+	// paceTimer resumes sending held back by the pacer.
+	paceTimer timer `state:"nosave"`
 }
 
 // protectedWriteList wraps the write list, checking for invalid state when
@@ -304,6 +343,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 	ep.snd.reorderTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.rc.reorderTimerExpired))
 	ep.snd.probeTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.probeTimerExpired))
 	ep.snd.corkTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.corkTimerExpired))
+	ep.snd.paceTimer.init(ep.snd.ep.stack.Clock(), timerHandler(ep.snd.ep, ep.snd.paceTimerExpired))
 
 	ep.snd.updateMaxPayloadSize(int(ep.snd.ep.route.MTU()), 0)
 	// Initialize SACK Scoreboard after updating max payload size as we use
@@ -341,6 +381,10 @@ func (s *sender) initCongestionControl(congestionControlName tcpip.CongestionCon
 	s.Ssthresh = InitialSsthresh
 
 	switch congestionControlName {
+	case ccBBR:
+		b := newBBRCC(s)
+		s.rcc = b
+		return b
 	case ccCubic:
 		return newCubicCC(s)
 	case ccReno:
@@ -1102,7 +1146,10 @@ func (s *sender) sendData() {
 	// "A TCP SHOULD set cwnd to no more than RW before beginning
 	// transmission if the TCP has not sent data in the interval exceeding
 	// the retrasmission timeout."
-	if !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
+	//
+	// A rate-based congestion control restarts from its bandwidth estimate
+	// instead (and paces, so there is no burst to avoid).
+	if s.rcc == nil && !s.FastRecovery.Active && s.state != tcpip.RTORecovery && s.ep.stack.Clock().NowMonotonic().Sub(s.LastSendTime) > s.RTO {
 		if s.SndCwnd > InitialCwnd {
 			s.SndCwnd = InitialCwnd
 		}
@@ -1110,6 +1157,9 @@ func (s *sender) sendData() {
 
 	var dataSent bool
 	for seg := s.writeNext; seg != nil && s.Outstanding < s.SndCwnd; seg = seg.Next() {
+		if s.rcc != nil && !s.paceGate() {
+			break
+		}
 		// NOTE(gvisor.dev/issue/11632): Use uint64 to avoid overflow.
 		cwndLimit := uint64(s.SndCwnd-s.Outstanding) * uint64(s.MaxPayloadSize)
 		if cwndLimit < uint64(limit) {
@@ -1128,7 +1178,6 @@ func (s *sender) sendData() {
 		s.Outstanding += s.pCount(seg, s.MaxPayloadSize)
 		s.updateWriteNext(seg.Next())
 	}
-
 	s.postXmit(dataSent, true /* shouldScheduleProbe */)
 }
 
@@ -1536,6 +1585,9 @@ func (s *sender) inRecovery() bool {
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	bestRTT := unknownRTT
+	if s.rcc != nil {
+		s.rs = rateSample{rtt: -1, priorInFlight: s.Outstanding}
+	}
 
 	// Check if we can extract an RTT measurement from this ack. Measure against
 	// the ACK's ingress time (rcvdSeg.rcvdTime), not the current clock: if the
@@ -1572,6 +1624,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
 				s.ep.scoreboard.Insert(sb)
 				rcvdSeg.hasNewSACKInfo = true
+				if s.rcc != nil {
+					s.rateMarkSACKed(sb, rcvdSeg.rcvdTime)
+				}
 			}
 		}
 
@@ -1691,6 +1746,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 				seg.TrimFront(ackLeft)
 				seg.sequenceNumber.UpdateForward(ackLeft)
 				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
+				if s.rcc != nil && !seg.rateCounted {
+					s.rateOnDelivered(seg, prevCount-s.pCount(seg, s.MaxPayloadSize), rcvdSeg.rcvdTime)
+				}
 				break
 			}
 
@@ -1705,6 +1763,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			}
 
 			s.writeList.Remove(seg)
+			if s.rcc != nil && !seg.rateCounted && seg.xmitCount > 0 {
+				s.rateOnDelivered(seg, s.pCount(seg, s.MaxPayloadSize), rcvdSeg.rcvdTime)
+			}
 
 			// If SACK is enabled then only reduce outstanding if
 			// the segment was not previously SACKED as these have
@@ -1765,6 +1826,13 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
+	// A rate-based congestion control sees every ACK, in recovery too, and
+	// sets cwnd and the pacing rate before anything below sends.
+	if s.rcc != nil {
+		s.rateGen(rcvdSeg.rcvdTime)
+		s.rcc.OnAck(&s.rs)
+	}
+
 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 		// Update RACK reorder window.
 		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
@@ -1818,7 +1886,20 @@ func (s *sender) sendSegment(seg *segment) tcpip.Error {
 			s.ep.stack.Stats().TCP.SlowStartRetransmits.Increment()
 		}
 	}
-	seg.xmitTime = s.ep.stack.Clock().NowMonotonic()
+	now := s.ep.stack.Clock().NowMonotonic()
+	if s.rcc != nil {
+		if s.SndUna == s.SndNxt {
+			s.rcc.OnTxStart()
+		}
+		if seg.xmitCount > 0 {
+			// Every retransmission repairs a packet the sender
+			// considers lost.
+			s.lostPackets += uint64(s.pCount(seg, s.MaxPayloadSize))
+		}
+		s.rateOnSend(seg, now)
+		s.paceCharge(seg.payloadSize(), now)
+	}
+	seg.xmitTime = now
 	seg.xmitCount++
 	seg.lost = false
 

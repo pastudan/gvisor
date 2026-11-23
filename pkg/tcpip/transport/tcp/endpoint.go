@@ -1212,6 +1212,7 @@ func (e *Endpoint) cleanupLocked() {
 		e.snd.probeTimer.cleanup()
 		e.snd.reorderTimer.cleanup()
 		e.snd.corkTimer.cleanup()
+		e.snd.paceTimer.cleanup()
 	}
 
 	if e.finWait2Timer != nil {
@@ -1699,6 +1700,13 @@ func (e *Endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 
 	e.LockUser()
 	defer e.UnlockUser()
+
+	// A rate-based congestion control needs to know whether the network or
+	// the application limits the sending rate; this is where the
+	// application shows up with more data (Linux: tcp_sendmsg_locked).
+	if e.snd != nil && e.snd.rcc != nil {
+		e.snd.rateCheckAppLimited()
+	}
 
 	// Return if either we didn't queue anything or if an error occurred while
 	// attempting to queue data.
