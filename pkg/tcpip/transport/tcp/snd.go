@@ -1515,8 +1515,21 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 
 	// Sort the SACK blocks. The first block is the most recent unacked
 	// block. The following blocks can be in arbitrary order.
-	sackBlocks := make([]header.SACKBlock, n)
-	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
+	// Only blocks the scoreboard takes (see handleRcvdSegment): above the
+	// cumulative ACK and below SND.NXT. A stale block below the ACK would
+	// mark segments acked (and count them in SackedOut) that the
+	// scoreboard never holds; their cumulative ACK then never takes them
+	// out of SackedOut again. Linux's tcp_sacktag_write_queue skips such
+	// blocks too.
+	sackBlocks := make([]header.SACKBlock, 0, n)
+	for _, sb := range rcvdSeg.parsedOptions.SACKBlocks[idx:] {
+		if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) {
+			sackBlocks = append(sackBlocks, sb)
+		}
+	}
+	if len(sackBlocks) == 0 {
+		return hasDSACK
+	}
 	// Ascending, because the walk below moves one cursor forward through
 	// the write list for all blocks (as Linux's tcp_sacktag_write_queue).
 	// In descending order only the highest block was processed: the
