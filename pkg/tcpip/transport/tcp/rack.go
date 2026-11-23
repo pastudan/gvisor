@@ -492,6 +492,14 @@ func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
 		if seg == snd.writeNext {
 			break
 		}
+		// Only detectLoss marks segments lost, and it never marks one at
+		// or after the first segment first sent after RACK.xmit_ts (see
+		// there); RACK.xmit_ts only moves forward and a retransmission
+		// clears the mark. So nothing from here on is marked lost, and
+		// the rest of the flight need not be walked.
+		if seg.xmitCount == 1 && seg.xmitTime.After(rc.XmitTime) {
+			break
+		}
 
 		if !seg.lost {
 			continue

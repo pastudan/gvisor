@@ -1279,7 +1279,16 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if s == nil {
 			break
 		}
+		// With more segments already queued (and processed in this same
+		// pass), a rate-based sender defers its whole-flight work to the
+		// last of them. See sender.deferWork.
+		if e.snd != nil && e.snd.rcc != nil {
+			e.snd.deferWork = i < maxSegmentsPerWake-1 && !e.segmentQueue.empty()
+		}
 		cont, err := e.handleSegmentLocked(s)
+		if e.snd != nil {
+			e.snd.deferWork = false
+		}
 		s.DecRef()
 		if err != nil {
 			return err
@@ -1287,6 +1296,9 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 		if !cont {
 			return nil
 		}
+	}
+	if e.snd != nil && e.snd.deferredPending {
+		e.snd.finishDeferred()
 	}
 
 	// The remote ACK-ing at least 1 byte is an indication that we have a

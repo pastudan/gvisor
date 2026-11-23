@@ -237,6 +237,47 @@ type sender struct {
 
 	// sackWalk holds the buffers of per-ACK scoreboard walks.
 	sackWalk sackWalk `state:"nosave"`
+
+	// deferWork is set while an ACK is processed that is followed by more
+	// ACKs already queued in the same pass. A rate-based congestion
+	// control then skips the work that walks the whole flight (pipe,
+	// RACK loss detection, repair, sending) and does it once, on the last
+	// ACK of the batch, as if the ACKs had arrived coalesced. Without it,
+	// a large window in recovery cost more per ACK than ACKs arrived, and
+	// ACKs queued up for hundreds of milliseconds (stale RTT, late repair,
+	// retransmit timeouts).
+	deferWork bool `state:"nosave"`
+
+	// deferredPending is set when an ACK deferred its work and no later
+	// ACK has done it yet (the batch's last segment may not reach the
+	// sender, e.g. when the receiver drops it). handleSegmentsLocked then
+	// calls finishDeferred.
+	deferredPending bool `state:"nosave"`
+}
+
+// finishDeferred does the whole-flight work a batched ACK deferred, when no
+// later ACK in the batch did it.
+//
+// +checklocks:s.ep.mu
+// +checklocksexclude:s.rtt.rttMutex
+func (s *sender) finishDeferred() {
+	if !s.deferredPending {
+		return
+	}
+	s.deferredPending = false
+	s.SetPipe()
+	s.rc.updateRACKReorderWindow()
+	now := s.ep.stack.Clock().NowMonotonic()
+	fastRetransmit := false
+	if numLost := s.rc.detectLoss(now); numLost > 0 && !s.FastRecovery.Active && s.state != tcpip.RTORecovery {
+		s.cc.HandleLossDetected()
+		s.enterRecovery()
+		fastRetransmit = true
+	}
+	if s.FastRecovery.Active {
+		s.rc.DoRecovery(nil, fastRetransmit)
+	}
+	s.sendData()
 }
 
 // protectedWriteList wraps the write list, checking for invalid state when
@@ -1284,10 +1325,17 @@ func (s *sender) SetPipe() {
 	smss := seqnum.Size(s.ep.scoreboard.SMSS())
 	w := &s.sackWalk
 	s.ep.scoreboard.startWalk(w)
-	for s1 := s.writeList.Front(); s1 != nil && s1.payloadSize() != 0 && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+	for s1 := s.writeList.Front(); s1 != nil && s.isAssignedSequenceNumber(s1); s1 = s1.Next() {
+		// The payload size is read once: it lives in the packet buffer,
+		// a separate cache line per segment, and this walk covers the
+		// whole flight.
+		size := s1.payloadSize()
+		if size == 0 {
+			break
+		}
 		// With GSO each segment can be much larger than SMSS. So check the segment
 		// in SMSS sized ranges.
-		segEnd := s1.sequenceNumber.Add(seqnum.Size(s1.payloadSize()))
+		segEnd := s1.sequenceNumber.Add(seqnum.Size(size))
 		for startSeq := s1.sequenceNumber; startSeq.LessThan(segEnd); startSeq = startSeq.Add(smss) {
 			endSeq := startSeq.Add(smss)
 			if segEnd.LessThan(endSeq) {
@@ -1696,7 +1744,11 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 			hasDSACK = s.walkSACK(rcvdSeg)
 		}
-		s.SetPipe()
+		// SetPipe walks the whole flight. A rate-based congestion control
+		// computes the pipe once per ACK, before it uses it (below).
+		if s.rcc == nil {
+			s.SetPipe()
+		}
 	}
 
 	ack := rcvdSeg.ackNumber
@@ -1864,7 +1916,9 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			s.Outstanding = 0
 		}
 
-		s.SetPipe()
+		if s.rcc == nil {
+			s.SetPipe()
+		}
 
 		// If all outstanding data was acknowledged the disable the timer.
 		// RFC 6298 Rule 5.3
@@ -1877,12 +1931,26 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		}
 	}
 
+	// A batched ACK (see deferWork) skips the whole-flight work below; the
+	// last ACK of the batch does it. Not when this ACK starts recovery:
+	// its fast retransmit is not left to a later ACK.
+	deferNow := s.deferWork && s.rcc != nil && !fastRetransmit &&
+		s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
+
 	// A rate-based congestion control sees every ACK, in recovery too, and
 	// sets cwnd and the pacing rate before anything below sends.
 	if s.rcc != nil {
+		if !deferNow {
+			s.SetPipe()
+		}
 		s.rateGen(rcvdSeg.rcvdTime)
 		s.rcc.OnAck(&s.rs)
 	}
+	if deferNow {
+		s.deferredPending = true
+		return
+	}
+	s.deferredPending = false
 
 	if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
 		// Update RACK reorder window.
