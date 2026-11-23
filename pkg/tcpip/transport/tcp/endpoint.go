@@ -3123,17 +3123,33 @@ func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketB
 func (e *Endpoint) updateSndBufferUsage(v int) {
 	sendBufferSize := e.getSendBufferSize()
 	e.sndQueueInfo.sndQueueMu.Lock()
-	notify := e.sndQueueInfo.SndBufUsed >= sendBufferSize>>1
+	// Writers are woken when the buffer drops below the wake threshold
+	// after having been above it. With a rate-based congestion control the
+	// threshold is two thirds, as in Linux (sk_stream_write_space wakes
+	// once free space is at least half of what is queued); otherwise half.
+	//
+	// In loss recovery, a hole at SND.UNA keeps every byte above it
+	// (in flight and SACKed) in the buffer. With the half rule a writer
+	// blocked on a full buffer could stay asleep with just over half in
+	// use, the sender ran out of new data to send, and with nothing sent
+	// after a lost retransmission only the retransmit timer could find it.
+	wakeBelow := func(size int) int {
+		if e.snd != nil && e.snd.rcc != nil {
+			return size / 3 * 2
+		}
+		return size >> 1
+	}
+	notify := e.sndQueueInfo.SndBufUsed >= wakeBelow(sendBufferSize)
 	e.sndQueueInfo.SndBufUsed -= v
 
 	// Get the new send buffer size with auto tuning, but do not set it
 	// unless we decide to notify the writers.
 	newSndBufSz := e.computeTCPSendBufferSize()
 
-	// We only notify when there is half the sendBufferSize available after
-	// a full buffer event occurs. This ensures that we don't wake up
-	// writers to queue just 1-2 segments and go back to sleep.
-	notify = notify && e.sndQueueInfo.SndBufUsed < int(newSndBufSz)>>1
+	// We only notify when the buffer drops below the threshold after a
+	// full buffer event occurs. This ensures that we don't wake up writers
+	// to queue just 1-2 segments and go back to sleep.
+	notify = notify && e.sndQueueInfo.SndBufUsed < wakeBelow(int(newSndBufSz))
 	e.sndQueueInfo.sndQueueMu.Unlock()
 
 	if notify {
