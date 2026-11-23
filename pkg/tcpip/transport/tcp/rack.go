@@ -382,6 +382,17 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 	w := &rc.snd.sackWalk
 	rc.snd.ep.scoreboard.startWalk(w)
 	for seg := rc.snd.writeList.Front(); seg != nil && seg.xmitCount != 0; seg = seg.Next() {
+		// First transmissions go out in sequence order, so their send
+		// times never decrease along the write list, and a later segment
+		// was first sent (and so any retransmission of it sent) no earlier
+		// than this one. Once a first transmission was sent after the most
+		// recently delivered packet, no segment from here on can be
+		// considered lost (Linux: tcp_rack_detect_loss walks its send-time
+		// ordered queue and stops at the same point). Without this, every
+		// ACK walked the whole flight even with no loss at all.
+		if seg.xmitCount == 1 && seg.xmitTime.After(rc.XmitTime) {
+			break
+		}
 		if sacked, _ := w.check(seg.sackBlock()); sacked {
 			continue
 		}
