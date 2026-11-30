@@ -28,7 +28,8 @@ so others can test it.
 ## Measurements
 
 Real path, Ashburn VA server to a San Francisco home, about 80 ms, one TCP
-connection through a tsnet gateway, Mbit/s:
+connection through a tsnet gateway, Mbit/s. Measured with commit 678cd4f of
+this branch (before the later SACK-walk and batching commits):
 
 | Gateway sender | Per connection |
 | --- | --- |
@@ -38,8 +39,9 @@ connection through a tsnet gateway, Mbit/s:
 | kernel TCP with BBR (kernel TUN) | 246-280 |
 
 Lab (Linux netem, 80 ms, 300 Mbit/s bottleneck, BBR with RACK and GSO, 4 runs,
-median Mbit/s): 0% loss 257-265, 0.1% 198-250, 1% 151-183, against kernel BBR
-265 / 266-277 / 250-276 on the same path.
+median Mbit/s, measured with commit 12ad746): 0% loss 257-265, 0.1% 198-250,
+1% 151-183, against kernel BBR 265 / 266-277 / 250-276 on the same path. The
+range in each cell is the 6 MiB and 16 MiB send buffer cases.
 
 ## Limits
 
